@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -185,24 +186,38 @@ class AnnotationEditor(QWidget):
         desktop = virtual_rect()
         self.win_w = max(image.width(), 1050)
         self.win_h = image.height() + TOOLBAR_H
-        x = min(max(origin.x(), desktop.left()), max(desktop.left(), desktop.right() - self.win_w))
-        y = min(max(origin.y(), desktop.top()), max(desktop.top(), desktop.bottom() - self.win_h))
-        self.setGeometry(x, y, self.win_w, self.win_h)
+        self._place_window(desktop)
         # 图片左上角与窗口（即原屏幕选区）对齐，右侧空白仅用于容纳工具栏
         self.image_x = 0
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self._build_toolbar()
+        # 小截图时按工具栏实际所需宽度扩展，避免按钮文字被压成“……”
+        self._ensure_toolbar_width(desktop)
+
+    def _place_window(self, desktop):
+        x = min(max(self.origin.x(), desktop.left()), max(desktop.left(), desktop.right() - self.win_w))
+        y = min(max(self.origin.y(), desktop.top()), max(desktop.top(), desktop.bottom() - self.win_h))
+        self.setGeometry(x, y, self.win_w, self.win_h)
+
+    def _ensure_toolbar_width(self, desktop):
+        needed = self.toolbar_layout.sizeHint().width() + 16
+        if needed > self.win_w:
+            self.win_w = min(needed, desktop.width())
+            self.toolbar_bar.resize(self.win_w, TOOLBAR_H)
+            self._place_window(desktop)
 
     # ---------------- UI ----------------
     def _build_toolbar(self):
         bar = DragBar(self)
         bar.setGeometry(0, self.base.height(), self.win_w, TOOLBAR_H)
         bar.setStyleSheet("background: #1f2023; border-top: 1px solid #3a3b40;")
+        self.toolbar_bar = bar
 
         row = QHBoxLayout(bar)
         row.setContentsMargins(8, 5, 8, 5)
         row.setSpacing(3)
+        self.toolbar_layout = row
 
         tools = [
             ("矩形", "rect"),
@@ -219,12 +234,15 @@ class AnnotationEditor(QWidget):
             btn.setText(label)
             btn.setCheckable(True)
             btn.setObjectName(key)
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn.clicked.connect(lambda checked=False, k=key: self.set_tool(k))
             row.addWidget(btn)
             self.tool_buttons[key] = btn
 
         row.addSpacing(8)
-        row.addWidget(QLabel("颜色"))
+        label_color = QLabel("颜色")
+        label_color.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        row.addWidget(label_color)
         self.color_buttons = []
         for c in COLORS:
             btn = QToolButton()
@@ -241,6 +259,7 @@ class AnnotationEditor(QWidget):
         custom_color = QToolButton()
         custom_color.setText("更多")
         custom_color.setToolTip("自定义颜色（适用于画笔和文字）")
+        custom_color.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         custom_color.clicked.connect(self.pick_color)
         row.addWidget(custom_color)
 
@@ -250,12 +269,15 @@ class AnnotationEditor(QWidget):
             btn = QToolButton()
             btn.setText(str(w))
             btn.setCheckable(True)
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn.clicked.connect(lambda checked=False, ww=w: self.set_width(ww))
             row.addWidget(btn)
             self.width_buttons.append((w, btn))
 
         row.addSpacing(8)
-        row.addWidget(QLabel("字号"))
+        label_size = QLabel("字号")
+        label_size.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        row.addWidget(label_size)
         self.size_combo = QComboBox()
         self.size_combo.setEditable(True)
         self.size_combo.addItems(["12", "16", "20", "24", "28", "32", "40", "48"])
@@ -276,6 +298,7 @@ class AnnotationEditor(QWidget):
             ("关闭", self.close_editor),
         ]:
             btn = QPushButton(label)
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn.clicked.connect(slot)
             row.addWidget(btn)
 
