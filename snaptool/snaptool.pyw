@@ -216,7 +216,8 @@ class SnapApp:
             "6. 复制：把标注后的图片放入剪贴板；保存：导出 PNG/JPG。\n"
             "7. 翻译：点“翻译”后在图片上框选文字，自动识别并翻译，可贴回截图（覆盖原文）。\n"
             "8. 托盘“翻译图片文字（打开图片）...”可直接翻译本地图片中的文字。\n"
-            "9. Esc 取消选区或关闭标注窗口。",
+            "9. 截图/批注后停止操作约 1.5 秒，会自动把结果复制到剪贴板并退出（连续操作会重新计时，不会中断叠加）。\n"
+            "10. Esc 取消选区或关闭标注窗口。",
         )
 
     # ---------------- 截图流程 ----------------
@@ -260,6 +261,7 @@ class SnapApp:
         self.editor.translateRequested.connect(self.do_translate)
         self.editor.restartRequested.connect(self.start_capture)
         self.editor.closedByUser.connect(self._on_editor_closed)
+        self.editor.autoFinished.connect(self._on_auto_finished)
         self.editor.show()
         self.editor.raise_()
         self.editor.activateWindow()
@@ -291,6 +293,12 @@ class SnapApp:
         if self.editor is not None:
             self.editor = None
 
+    def _on_auto_finished(self):
+        self.tray.showMessage(
+            "截图工具", "截图已复制到剪贴板，可直接粘贴（Ctrl+V）",
+            QSystemTrayIcon.Information, 2500,
+        )
+
     # ---------------- 翻译流程 ----------------
     def do_translate(self, rect: QRect):
         if not self.editor:
@@ -303,6 +311,8 @@ class SnapApp:
         if self.translate_dialog:
             self.translate_dialog.close()
             self.translate_dialog = None
+        if self.editor is not None:
+            self.editor.pause_auto_finish()  # 翻译期间不自动退出
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self.tray.showMessage("截图翻译", "正在识别文字…", QSystemTrayIcon.Information, 2000)
         self.worker = TranslateWorker(qimg, target)
@@ -315,6 +325,8 @@ class SnapApp:
 
     def _on_translate_error(self, msg: str):
         self._finish_busy()
+        if self.editor is not None:
+            self.editor.resume_auto_finish()
         log(msg)
         self.tray.showMessage("截图翻译", msg[:80], QSystemTrayIcon.Warning, 3000)
 
@@ -335,9 +347,12 @@ class SnapApp:
                     self.tray.showMessage("截图翻译", f"翻译失败：{exc}", QSystemTrayIcon.Warning, 3000)
                 original = text
             else:
+                if self.editor is not None:
+                    self.editor.resume_auto_finish()
                 return
         note = "" if translated.strip() else "译文获取失败，可直接编辑上方文本框。"
         dlg = TranslateResultDialog(original, translated, target, note)
+        dlg.closed.connect(self._on_translate_dialog_closed)
         dlg.pasteRequested.connect(self._paste_translation)
         dlg.exportRequested.connect(self._export_translation)
         dlg.switchDirection.connect(
@@ -349,6 +364,10 @@ class SnapApp:
                      max(virtual_rect().top(), self.editor.y() - 60))
         dlg.show()
         dlg.raise_()
+
+    def _on_translate_dialog_closed(self):
+        if self.editor is not None:
+            self.editor.resume_auto_finish()
 
     def _paste_translation(self, text: str):
         if not self.editor:

@@ -17,6 +17,7 @@ class TranslateResultDialog(QWidget):
     pasteRequested = Signal(str)
     exportRequested = Signal(str)
     switchDirection = Signal()
+    closed = Signal()
 
     def __init__(self, original: str, translated: str, target: str, note: str = ""):
         super().__init__(
@@ -106,3 +107,7 @@ class TranslateResultDialog(QWidget):
 
     def _switch(self):
         self.switchDirection.emit()
+
+    def closeEvent(self, event):
+        self.closed.emit()
+        super().closeEvent(event)

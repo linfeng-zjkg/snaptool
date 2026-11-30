@@ -5,7 +5,7 @@ import copy
 import math
 from datetime import datetime
 
-from PySide6.QtCore import QPoint, QPointF, QRect, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QSettings, Qt, Signal, QTimer
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -35,6 +35,9 @@ from capture import virtual_rect
 
 TOOLBAR_H = 62
 COLORS = ["#ff3b30", "#ffcc00", "#34c759", "#007aff", "#ffffff", "#1c1c1e"]
+AUTO_FINISH_MS = 1500   # 批注后空闲多久自动复制并退出
+AUTO_INITIAL_MS = 5000  # 刚截图后给更长的操作时间
+SESSION_KEY = "SnapTool"
 
 
 class DragBar(QWidget):
@@ -60,10 +63,12 @@ class DragBar(QWidget):
 
 
 class InlineTextEdit(QLineEdit):
-    def __init__(self, parent, on_done, size=20, color="#111111", initial="", on_move=None):
+    def __init__(self, parent, on_done, size=20, color="#111111", initial="", on_move=None,
+                 on_cancel=None):
         super().__init__(parent)
         self.on_done = on_done
         self.on_move = on_move
+        self.on_cancel = on_cancel
         self._committed = False
         self._press_global = None
         self._press_pos = None
@@ -98,6 +103,8 @@ class InlineTextEdit(QLineEdit):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
             self._committed = True
+            if self.on_cancel:
+                self.on_cancel()
             self.deleteLater()
         else:
             super().keyPressEvent(event)
@@ -139,6 +146,7 @@ class AnnotationEditor(QWidget):
     translateRequested = Signal(QRect)  # 图片坐标下的选区
     restartRequested = Signal()
     closedByUser = Signal()
+    autoFinished = Signal()  # 空闲后已自动复制到剪贴板
 
     def __init__(self, image: QImage, origin: QPoint):
         super().__init__(
@@ -165,6 +173,14 @@ class AnnotationEditor(QWidget):
         self.selected_text_index: int | None = None
         self._syncing_controls = False
         self._text_drag: dict | None = None
+
+        # 空闲自动完成：截图/批注后暂停操作即自动复制并退出
+        self._auto_pause = 0  # >0 时暂停计时（文字编辑、对话框、翻译中）
+        self._pointer_down = False
+        self._finishing = False
+        self._auto_timer = QTimer(self)
+        self._auto_timer.setSingleShot(True)
+        self._auto_timer.timeout.connect(self._auto_finish)
 
         desktop = virtual_rect()
         self.win_w = max(image.width(), 1050)
@@ -282,6 +298,7 @@ class AnnotationEditor(QWidget):
         self.tool = key
         for k, btn in self.tool_buttons.items():
             btn.setChecked(k == key)
+        self._schedule_auto_finish()
 
     def set_color(self, col):
         self.color = QColor(col)
@@ -290,11 +307,13 @@ class AnnotationEditor(QWidget):
         if not self._syncing_controls and self._selected_text() is not None:
             self._selected_text()["color"] = QColor(col).name()
             self._invalidate()
+        self._schedule_auto_finish()
 
     def set_width(self, w):
         self.pen_width = w
         for width, btn in self.width_buttons:
             btn.setChecked(width == w)
+        self._schedule_auto_finish()
 
     def _on_size_changed(self, value):
         try:
@@ -304,6 +323,7 @@ class AnnotationEditor(QWidget):
         if not self._syncing_controls and self._selected_text() is not None:
             self._selected_text()["size"] = self.text_size
             self._invalidate()
+        self._schedule_auto_finish()
 
     def _selected_text(self):
         i = self.selected_text_index
@@ -338,7 +358,11 @@ class AnnotationEditor(QWidget):
         self._syncing_controls = False
 
     def pick_color(self):
-        color = QColorDialog.getColor(self.color, self, "选择颜色")
+        self.pause_auto_finish()
+        try:
+            color = QColorDialog.getColor(self.color, self, "选择颜色")
+        finally:
+            self.resume_auto_finish()
         if color.isValid():
             self.set_color(color.name())
             for c, btn in self.color_buttons:
@@ -478,6 +502,50 @@ class AnnotationEditor(QWidget):
         self._cache = None
         self.update()
 
+    # ---------------- 空闲自动完成 ----------------
+    def _auto_ready(self) -> bool:
+        return (
+            self._auto_pause <= 0
+            and not self._pointer_down
+            and self._text_edit is None
+            and self.isVisible()
+        )
+
+    def _schedule_auto_finish(self, delay: int | None = None):
+        if self._finishing:
+            return
+        if not self._auto_ready():
+            self._auto_timer.stop()
+            return
+        self._auto_timer.start(AUTO_FINISH_MS if delay is None else delay)
+
+    def pause_auto_finish(self):
+        """暂时挂起自动完成（文字编辑、弹窗、翻译等）。"""
+        self._auto_pause += 1
+        self._auto_timer.stop()
+
+    def resume_auto_finish(self):
+        """恢复自动完成计时。"""
+        self._auto_pause = max(0, self._auto_pause - 1)
+        if self._auto_pause == 0:
+            self._schedule_auto_finish()
+
+    def _auto_finish(self):
+        if not self._auto_ready():
+            return
+        self._finishing = True
+        try:
+            self._commit_pending_text()
+            QGuiApplication.clipboard().setImage(self.render_all())
+            self.autoFinished.emit()
+        finally:
+            self._finishing = False
+        self.close_editor()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_auto_finish(AUTO_INITIAL_MS)
+
     # ---------------- 鼠标 / 键盘 ----------------
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -485,6 +553,8 @@ class AnnotationEditor(QWidget):
         pos = self._local_to_image(event.position().toPoint())
         if pos.y() < 0 or pos.y() >= self.base.height() or pos.x() < 0 or pos.x() >= self.base.width():
             return
+        self._pointer_down = True
+        self.pause_auto_finish()
         hit = self._hit_text(pos)
         if hit is not None:
             self.selected_text_index = hit
@@ -507,6 +577,9 @@ class AnnotationEditor(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         self._text_drag = None
+        if self._pointer_down:
+            self._pointer_down = False
+            self.resume_auto_finish()
         if event.button() != Qt.LeftButton:
             return
         pos = self._local_to_image(event.position().toPoint())
@@ -549,6 +622,9 @@ class AnnotationEditor(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._pointer_down:
+            self._pointer_down = False
+            self.resume_auto_finish()
         if self._text_drag is not None:
             self._text_drag = None
             self.unsetCursor()
@@ -587,6 +663,7 @@ class AnnotationEditor(QWidget):
     def _open_text_input(self, pos, index: int | None = None):
         # 先保存上一条正在编辑的文字，避免切换时丢失
         self._commit_pending_text()
+        self.pause_auto_finish()
         existing = None
         if index is not None and 0 <= index < len(self.shapes):
             existing = self.shapes[index]
@@ -624,8 +701,14 @@ class AnnotationEditor(QWidget):
                 self.selected_text_index = len(self.shapes) - 1
             self._text_edit = None
             self._invalidate()
+            self.resume_auto_finish()
 
-        self._text_edit = InlineTextEdit(self, done, size, color, initial, on_move)
+        def cancel():
+            if self._text_edit is not None:
+                self._text_edit = None
+            self.resume_auto_finish()
+
+        self._text_edit = InlineTextEdit(self, done, size, color, initial, on_move, cancel)
         self._text_edit.move(self.image_x + current["pos"].x(), max(0, current["pos"].y() - size // 2))
         self._text_edit.resize(260, max(30, size + 14))
         self._text_edit.show()
@@ -638,6 +721,7 @@ class AnnotationEditor(QWidget):
             del self.shapes[self.selected_text_index]
             self.selected_text_index = None
             self._invalidate()
+            self._schedule_auto_finish()
             return
         mods = event.modifiers()
         if mods & Qt.ControlModifier:
@@ -670,6 +754,7 @@ class AnnotationEditor(QWidget):
         self.shapes = self.undo_stack.pop()
         self.selected_text_index = None
         self._invalidate()
+        self._schedule_auto_finish()
 
     def redo(self):
         if not self.redo_stack:
@@ -678,6 +763,7 @@ class AnnotationEditor(QWidget):
         self.shapes = self.redo_stack.pop()
         self.selected_text_index = None
         self._invalidate()
+        self._schedule_auto_finish()
 
     def add_translation_block(self, rect: QRect, text: str):
         """用白底覆盖原文区域，并在原位置绘制译文。"""
@@ -691,6 +777,7 @@ class AnnotationEditor(QWidget):
         )
         self.set_tool("rect")
         self._invalidate()
+        self._schedule_auto_finish()
 
     def add_translation_text(self, pos: QPoint, text: str):
         self._push_undo()
@@ -706,6 +793,7 @@ class AnnotationEditor(QWidget):
         )
         self.set_tool("rect")
         self._invalidate()
+        self._schedule_auto_finish()
 
     def copy_to_clipboard(self):
         QGuiApplication.clipboard().setImage(self.render_all())
@@ -713,9 +801,13 @@ class AnnotationEditor(QWidget):
 
     def save(self):
         default = "截图_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".png"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "保存截图", default, "PNG 图片 (*.png);;JPEG 图片 (*.jpg)"
-        )
+        self.pause_auto_finish()
+        try:
+            path, _ = QFileDialog.getSaveFileName(
+                self, "保存截图", default, "PNG 图片 (*.png);;JPEG 图片 (*.jpg)"
+            )
+        finally:
+            self.resume_auto_finish()
         if not path:
             return
         ok = self.render_all().save(path)
@@ -723,9 +815,11 @@ class AnnotationEditor(QWidget):
             QMessageBox.warning(self, "保存失败", "无法写入文件：" + path)
 
     def close_editor(self):
+        self._auto_timer.stop()
         self.close()
 
     def closeEvent(self, event):
+        self._auto_timer.stop()
         self.closedByUser.emit()
         super().closeEvent(event)
 
