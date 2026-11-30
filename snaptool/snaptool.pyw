@@ -29,7 +29,7 @@ from capture import grab_virtual, set_dpi_awareness, virtual_rect
 from editor import AnnotationEditor
 from hotkey import HOTKEY_ID, WM_HOTKEY, HotkeyFilter
 from selection import SelectWindow
-from translate import TranslateWorker, WarmupThread, translate_text
+from translate import TranslateAllWorker, TranslateWorker, WarmupThread, translate_text
 from translate_dialog import TranslateResultDialog
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -117,6 +117,7 @@ class SnapApp:
         self.worker: TranslateWorker | None = None
         self.last_crop = None
         self.last_rect = QRect()
+        self.last_translation_applied = False  # 译文是否已覆盖到截图（整图翻译）
         self.settings = QSettings("SnapTool", "Settings")
         self.target = self.settings.value("target", "auto", str)
 
@@ -213,9 +214,9 @@ class SnapApp:
             "3. 工具栏可选颜色（含自定义）、画笔粗细和文字字号；先选颜色/字号再添加文字。\n"
             "4. 点击已有文字可选中，选中后改颜色/字号立即生效；按住文字拖动可移动位置；双击文字可改内容并可在输入时拖动编辑框，Delete 删除。\n"
             "5. Ctrl+Z 撤销，Ctrl+Y 重做；Ctrl+C 复制，Ctrl+S 保存。\n"
-            "6. 复制：把标注后的图片放入剪贴板；保存：导出 PNG/JPG。\n"
-            "7. 翻译：点“翻译”后在图片上框选文字，自动识别并翻译，可贴回截图（覆盖原文）。\n"
-            "8. 托盘“翻译图片文字（打开图片）...”可直接翻译本地图片中的文字。\n"
+            "6. 复制：把标注后的图片放入剪贴板并退出；保存：导出 PNG/JPG 后自动退出。\n"
+            "7. 翻译：点“翻译”即自动识别整张截图中的所有英文并逐处翻译成中文（覆盖原文），无需框选。\n"
+            "8. 托盘“翻译图片文字（打开图片）...”可直接翻译本地图片中的英文。\n"
             "9. 截图/批注后停止操作约 1.5 秒，会自动把结果复制到剪贴板并退出（连续操作会重新计时，不会中断叠加）。\n"
             "10. Esc 取消选区或关闭标注窗口。",
         )
@@ -259,6 +260,7 @@ class SnapApp:
         self.dim.show()
         self.editor = AnnotationEditor(qimg, origin)
         self.editor.translateRequested.connect(self.do_translate)
+        self.editor.translateAllRequested.connect(self.do_translate_all)
         self.editor.restartRequested.connect(self.start_capture)
         self.editor.closedByUser.connect(self._on_editor_closed)
         self.editor.autoFinished.connect(self._on_auto_finished)
@@ -284,7 +286,7 @@ class SnapApp:
             desktop.top() + max(0, (desktop.height() - qimg.height()) // 2),
         )
         self._open_editor(qimg, origin)
-        self.do_translate(QRect(0, 0, qimg.width(), qimg.height()))
+        self.do_translate_all()
 
     def _on_editor_closed(self):
         if self.dim is not None:
@@ -305,7 +307,51 @@ class SnapApp:
             return
         self.last_crop = self.editor.base.copy(rect)
         self.last_rect = QRect(rect)
+        self.last_translation_applied = False
         self._run_translate(self.last_crop, self.target)
+
+    def do_translate_all(self):
+        """整图翻译：把所有英文翻译成中文，并把译文覆盖到截图对应位置。"""
+        if not self.editor:
+            return
+        full = self.editor.base
+        self.last_crop = full.copy()
+        self.last_rect = QRect(0, 0, full.width(), full.height())
+        self.last_translation_applied = True
+        if self.translate_dialog:
+            self.translate_dialog.close()
+            self.translate_dialog = None
+        self.editor.pause_auto_finish()  # 翻译期间不自动退出
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.tray.showMessage("截图翻译", "正在识别并翻译图中的英文…",
+                              QSystemTrayIcon.Information, 2000)
+        self.all_worker = TranslateAllWorker(full)
+        self.all_worker.resultReady.connect(self._on_translate_all_result)
+        self.all_worker.error.connect(self._on_translate_all_error)
+        self.all_worker.start()
+
+    def _on_translate_all_error(self, msg: str):
+        self._finish_busy()
+        if self.editor is not None:
+            self.editor.resume_auto_finish()
+        log(msg)
+        self.tray.showMessage("截图翻译", msg[:80], QSystemTrayIcon.Warning, 3000)
+
+    def _on_translate_all_result(self, blocks: list):
+        self._finish_busy()
+        if self.editor is None:
+            return
+        if not blocks:
+            self.editor.resume_auto_finish()
+            self.tray.showMessage("截图翻译", "图中没有识别到需要翻译的英文。",
+                                  QSystemTrayIcon.Information, 2500)
+            return
+        # 逐处把英文替换为译文，直接显示在截图上，不弹结果窗口
+        self.editor.translate_all(blocks)
+        self.editor.resume_auto_finish()
+        self.editor.raise_()
+        self.tray.showMessage("截图翻译", "已将图中的英文翻译成中文。",
+                              QSystemTrayIcon.Information, 2000)
 
     def _run_translate(self, qimg, target: str):
         if self.translate_dialog:
@@ -378,9 +424,10 @@ class SnapApp:
     def _export_translation(self, text: str):
         if not self.editor:
             return
-        self.editor.add_translation_block(self.last_rect, text)
+        if not self.last_translation_applied:
+            self.editor.add_translation_block(self.last_rect, text)
+        # save() 成功后会自动关闭编辑器
         self.editor.save()
-        self.editor.raise_()
 
     # ---------------- 退出 ----------------
     def quit(self):

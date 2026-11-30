@@ -19,7 +19,8 @@ class TranslateResultDialog(QWidget):
     switchDirection = Signal()
     closed = Signal()
 
-    def __init__(self, original: str, translated: str, target: str, note: str = ""):
+    def __init__(self, original: str, translated: str, target: str, note: str = "",
+                 show_paste: bool = True):
         super().__init__(
             None,
             Qt.Window
@@ -72,19 +73,19 @@ class TranslateResultDialog(QWidget):
 
         btn_row = QVBoxLayout()
         row1 = QHBoxLayout()
-        for text, slot in [
-            ("切换方向", self._switch),
-            ("复制译文", self._copy),
-            ("贴到截图", self._paste),
-            ("关闭", self.close),
-        ]:
+        actions = [("切换方向", self._switch), ("复制译文", self._copy)]
+        if show_paste:
+            actions.append(("贴到截图", self._paste))
+        actions.append(("关闭", self.close))
+        for text, slot in actions:
             btn = QPushButton(text)
             btn.clicked.connect(slot)
             row1.addWidget(btn)
         btn_row.addLayout(row1)
 
         row2 = QHBoxLayout()
-        export_btn = QPushButton("保存译文图片（覆盖原文）")
+        export_label = "保存译文图片（覆盖原文）" if show_paste else "保存译文图片"
+        export_btn = QPushButton(export_label)
         export_btn.clicked.connect(self._export)
         row2.addWidget(export_btn)
         btn_row.addLayout(row2)

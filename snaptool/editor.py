@@ -145,6 +145,7 @@ class InlineTextEdit(QLineEdit):
 
 class AnnotationEditor(QWidget):
     translateRequested = Signal(QRect)  # 图片坐标下的选区
+    translateAllRequested = Signal()    # 整图英文翻译成中文
     restartRequested = Signal()
     closedByUser = Signal()
     autoFinished = Signal()  # 空闲后已自动复制到剪贴板
@@ -318,6 +319,11 @@ class AnnotationEditor(QWidget):
         self.set_width(3)
 
     def set_tool(self, key):
+        if key == "translate":
+            # 点击“翻译”直接对整张截图做英译中，无需再框选；保持上一个标注工具
+            self.translateAllRequested.emit()
+            self._schedule_auto_finish()
+            return
         self.tool = key
         for k, btn in self.tool_buttons.items():
             btn.setChecked(k == key)
@@ -478,15 +484,18 @@ class AnnotationEditor(QWidget):
             p.fillRect(r, QColor(255, 255, 255, 255))
             p.setPen(QPen(QColor("#d32f2f"), 1))
             p.drawRect(r.adjusted(0, 0, -1, -1))
-            inner = r.adjusted(8, 4, -8, -4)
-            size = 16
+            text = shape["text"]
+            inner = r.adjusted(4, 2, -4, -2)
+            if inner.width() < 8 or inner.height() < 8:
+                inner = r
+            size = max(8, min(20, r.height() - 4))
             font = QFont("Microsoft YaHei", size)
             font.setBold(True)
-            while size > 8:
+            while size > 6:
                 font = QFont("Microsoft YaHei", size)
                 font.setBold(True)
                 fm = QFontMetrics(font)
-                if fm.boundingRect(inner, Qt.TextWordWrap, shape["text"]).height() <= inner.height():
+                if fm.boundingRect(inner, Qt.TextWordWrap, text).height() <= inner.height():
                     break
                 size -= 1
             p.setFont(font)
@@ -494,7 +503,7 @@ class AnnotationEditor(QWidget):
             p.drawText(
                 inner,
                 Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap,
-                shape["text"],
+                text,
             )
             p.end()
             return img
@@ -802,6 +811,22 @@ class AnnotationEditor(QWidget):
         self._invalidate()
         self._schedule_auto_finish()
 
+    def translate_all(self, blocks: list[tuple[tuple[int, int, int, int], str, str]]):
+        """把整图识别出的英文逐处覆盖为中文译文。"""
+        if not blocks:
+            return
+        self._push_undo()
+        for (x1, y1, x2, y2), original, translated in blocks:
+            self.shapes.append(
+                {
+                    "type": "translate_block",
+                    "rect": QRect(x1, y1, x2 - x1, y2 - y1),
+                    "text": translated,
+                }
+            )
+        self._invalidate()
+        self._schedule_auto_finish()
+
     def add_translation_text(self, pos: QPoint, text: str):
         self._push_undo()
         self.shapes.append(
@@ -836,6 +861,9 @@ class AnnotationEditor(QWidget):
         ok = self.render_all().save(path)
         if not ok:
             QMessageBox.warning(self, "保存失败", "无法写入文件：" + path)
+            return
+        # 保存成功后自动退出，无需再点“关闭”
+        self.close_editor()
 
     def close_editor(self):
         self._auto_timer.stop()
